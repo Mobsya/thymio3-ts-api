@@ -1,5 +1,7 @@
 import { compareVersions } from "./firmware-compatibility";
-import { uploadFirmware } from "./ota";
+import type { FirmwareInfo } from './device-info';
+import * as ota from './ota';
+import { rebootForOTARetry, type PythonConnection } from './ota-recovery'; // OTA_LEGACY_1_10_4
 
 const FIRMWARE_RELEASES_URL = "https://mobsya.github.io/thymio3-firmware-esp32/releases.json";
 const DOWNLOAD_OPTIONS: RequestInit = {
@@ -40,6 +42,21 @@ interface FirmwareCatalog {
   releases: FirmwareRelease[];
 }
 
+export interface FirmwareUpdateConnection {
+  readonly device: BluetoothDevice | undefined;
+  readonly generation: number;
+  readonly readyEvents: EventTarget;
+  isConnected(): boolean;
+  prepareForUpload(signal: AbortSignal): Promise<BluetoothRemoteGATTServer>;
+  getFirmwareInfo(): Promise<FirmwareInfo>;
+  restoreServices(): Promise<void>;
+  announceReady(): void;
+  getPythonConnection(): PythonConnection; // OTA_LEGACY_1_10_4
+}
+
+let currentUpdate: AbortController | undefined;
+let updateDevice: BluetoothDevice | undefined;
+
 export async function fetchFirmwareVersions(
   options: FirmwareUpdateOptions = {}
 ): Promise<FirmwareVersion[]> {
@@ -51,9 +68,9 @@ export async function fetchFirmwareVersions(
     .map(toFirmwareVersion);
 }
 
-async function fetchFirmwareCatalog(): Promise<FirmwareCatalog> {
+async function fetchFirmwareCatalog(signal?: AbortSignal): Promise<FirmwareCatalog> {
   try {
-    const response = await fetch(FIRMWARE_RELEASES_URL, DOWNLOAD_OPTIONS);
+    const response = await fetch(FIRMWARE_RELEASES_URL, signal ? { ...DOWNLOAD_OPTIONS, signal } : DOWNLOAD_OPTIONS);
 
     if (!response.ok) {
       throw new Error('Failed to fetch firmware releases');
@@ -81,10 +98,18 @@ export async function getNewFirmware(
   localVersion: string,
   options: FirmwareUpdateOptions = {}
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const latestRelease = await getLatestRelease(options);
+  return (await getFirmwareUpdate(localVersion, options)).firmware;
+}
+
+export async function getFirmwareUpdate(
+  localVersion: string,
+  options: FirmwareUpdateOptions = {},
+  signal?: AbortSignal,
+): Promise<{ firmware: Uint8Array<ArrayBuffer>; version: string }> {
+  const latestRelease = await getLatestRelease(options, signal);
 
   if (isNewerVersion(latestRelease.version, localVersion)) {
-    return downloadFirmware(latestRelease.asset);
+    return { firmware: await downloadFirmware(latestRelease.asset, signal), version: latestRelease.version };
   } else {
     throw new Error(
       `The local version ${localVersion} is the same or newer than the latest firmware version ${latestRelease.version}`
@@ -98,11 +123,133 @@ export async function updateFirmware(
   options: FirmwareUpdateOptions = {}
 ): Promise<void> {
   const newFirmware = await getNewFirmware(localVersion, options);
-  return await uploadFirmware(server, newFirmware);
+  return await ota.uploadFirmware(server, newFirmware);
 }
 
-async function downloadFirmware(asset: FirmwareAsset): Promise<Uint8Array<ArrayBuffer>> {
-  const response = await fetch(asset.url, DOWNLOAD_OPTIONS);
+export function ownsDevice(device: BluetoothDevice): boolean {
+  return updateDevice === device;
+}
+
+export function abortFirmwareUpdate(reason: Error): void {
+  currentUpdate?.abort(reason);
+}
+
+// OTA_LEGACY_1_10_4: Remove all lines with this marker and the resulting empty
+// OTA_LEGACY_1_10_4: ota-recovery.ts once every supported receiver clears partial
+// OTA_LEGACY_1_10_4: sectors, discards queued data and aborts flash before its STOP ACK.
+export async function runFirmwareUpdate(
+  connection: FirmwareUpdateConnection,
+  load: (signal: AbortSignal) => Promise<{ firmware: Uint8Array<ArrayBuffer>; version?: string }>,
+): Promise<void> {
+  if (currentUpdate) throw new Error('Firmware update already in progress');
+  const robot = connection.device;
+  if (!robot || !connection.isConnected()) throw new Error('Bluetooth GATT server is not connected');
+  const controller = new AbortController();
+  const signal = controller.signal;
+  currentUpdate = controller;
+  const initialGeneration = connection.generation;
+  let pausedGeneration: number | undefined;
+  let installationPending = false;
+
+  async function ready(afterGeneration?: number) {
+    signal.throwIfAborted();
+    if (connection.device !== robot) throw new Error('Firmware update device changed');
+    let onReady!: () => void;
+    const connected = new Promise<void>(resolve => {
+      onReady = () => {
+        const fresh = afterGeneration === undefined || afterGeneration !== connection.generation;
+        if (fresh && connection.isConnected() && connection.device === robot) resolve();
+      };
+      connection.readyEvents.addEventListener('ready', onReady);
+      onReady();
+    });
+    try { await ota.waitForOTA(connected, signal, 90_000, 'Reconnecting to the firmware update device'); }
+    finally { connection.readyEvents.removeEventListener('ready', onReady); }
+  }
+
+  async function attempt(firmware: Uint8Array<ArrayBuffer>, options: ota.AttemptOptions) {
+    signal.throwIfAborted();
+    pausedGeneration = connection.generation;
+    const server = await ota.waitForOTA(connection.prepareForUpload(signal), signal, 15_000, 'Preparing Bluetooth services for OTA');
+    signal.throwIfAborted();
+    if (pausedGeneration !== connection.generation) throw new Error('Bluetooth connection changed during OTA setup');
+    await ota.uploadFirmware(server, firmware, { ...options, signal });
+  }
+
+  try {
+    const { firmware, version } = await ota.waitForOTA(load(signal), signal);
+    signal.throwIfAborted();
+    if (initialGeneration !== connection.generation) throw new Error('Bluetooth connection changed before firmware upload');
+    updateDevice = robot;
+    let generation = initialGeneration;
+    let stopBeforeStart = false;
+    for (const smallPackets of [false, true]) {
+      try {
+        await attempt(firmware, { smallPackets, stopBeforeStart });
+        return;
+      } catch (error) {
+        installationPending = error instanceof ota.OTAInterrupted && error.phase === 'installation';
+        signal.throwIfAborted();
+        if (!(error instanceof ota.OTAInterrupted)) throw error;
+        if (installationPending) {
+          if (!version) throw new Error('Firmware installation outcome unknown; check the installed version', { cause: error });
+          // The robot may still be committing flash. Wait for its own reboot.
+          await ready(generation);
+          const installed = (await connection.getFirmwareInfo()).esp32_ver;
+          if (installed.replace(/^v/i, '') !== version.replace(/^v/i, '')) {
+            throw new Error(`Could not confirm installation of firmware ${version}`, { cause: error });
+          }
+          signal.throwIfAborted();
+          if (!error.finalSectorAcknowledged) ota.reportRetryProgress(firmware.length, true);
+          return;
+        }
+        if (smallPackets) throw error;
+        console.warn('OTA transfer interrupted; restarting with writes of at most 122 bytes', error);
+        const renew =
+          error.phase === 'transfer' || // OTA_LEGACY_1_10_4: restore Python and stdout for the reboot.
+          error.phase === 'probe';
+        if (renew && generation === connection.generation && robot.gatt?.connected) robot.gatt.disconnect();
+        await ready(renew ? generation : undefined);
+        stopBeforeStart = error.phase === 'transfer';
+        if (stopBeforeStart) { // OTA_LEGACY_1_10_4
+          await rebootForOTARetry(robot, connection.getPythonConnection, ready, signal); // OTA_LEGACY_1_10_4
+          stopBeforeStart = false; // OTA_LEGACY_1_10_4: the reboot cleared the receiver.
+        } // OTA_LEGACY_1_10_4
+        generation = connection.generation;
+        ota.reportRetryProgress(firmware.length);
+      }
+    }
+  } finally {
+    controller.abort(new Error('Firmware update finished'));
+    currentUpdate = undefined;
+    const ownedLink = updateDevice === robot;
+    updateDevice = undefined;
+    if (ownedLink && connection.device === robot && connection.isConnected()) {
+      if (pausedGeneration === connection.generation) {
+        // An unsuccessful attempt can leave main-service notifications stopped.
+        // Release through the normal reconnect/setup path before resuming clients.
+        if (installationPending) {
+          // Restore subscriptions on the current link without disconnecting a robot
+          // that could still be finishing installation. Link loss starts normal reconnect.
+          void connection.restoreServices().catch(error => console.warn('Restoring Bluetooth after OTA:', error));
+        } else {
+          robot.gatt?.disconnect();
+        }
+      } else if (connection.generation !== initialGeneration) {
+        connection.announceReady();
+      }
+    }
+  }
+}
+
+export async function stopFirmwareUpload(): Promise<void> {
+  if (!currentUpdate) throw new Error('OTA command characteristic is not connected');
+  currentUpdate.abort(new Error('Firmware upload aborted'));
+  await ota.cancelActiveAttempt();
+}
+
+async function downloadFirmware(asset: FirmwareAsset, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  const response = await fetch(asset.url, signal ? { ...DOWNLOAD_OPTIONS, signal } : DOWNLOAD_OPTIONS);
 
   if (!response.ok) throw new Error("Firmware download failed");
 
@@ -127,8 +274,8 @@ async function downloadFirmware(asset: FirmwareAsset): Promise<Uint8Array<ArrayB
   return firmware;
 }
 
-async function getLatestRelease(options: FirmwareUpdateOptions) {
-  const catalog = await fetchFirmwareCatalog();
+async function getLatestRelease(options: FirmwareUpdateOptions, signal?: AbortSignal) {
+  const catalog = await fetchFirmwareCatalog(signal);
 
   if (catalog.releases.length === 0) {
     throw new Error('No firmware releases found');

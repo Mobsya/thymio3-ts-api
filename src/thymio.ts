@@ -5,7 +5,6 @@ import * as command from './command';
 import * as python from './python';
 import * as sensorStream from './sensor-stream';
 import * as updater from './updater';
-import * as ota from './ota';
 import * as audio from './audio';
 import * as files from './files';
 import * as deviceInfo from './device-info';
@@ -21,6 +20,10 @@ import { negotiateMTU } from "./mtu";
 
 let connectionGeneration = 0;
 let connectionReady = false;
+let firmwareOnConnection: Promise<FirmwareInfo> | undefined;
+// During OTA recovery the connection is ready for the updater before it is
+// handed back to clients (some clients start another update on connect).
+const readyConnections = new EventTarget();
 let notificationsNeedReset = false;
 const NOTIFICATION_CLEANUP_TIMEOUT_MS = 1000;
 
@@ -58,6 +61,7 @@ function getDeviceRequestOptions(): RequestDeviceOptions {
  * Request a bluetooth device and connect to it.
  */
 export async function requestAndConnect(): Promise<void> {
+  updater.abortFirmwareUpdate(new Error('Firmware update superseded by a new connection'));
   const generation = ++connectionGeneration;
   try {
     if (!navigator.bluetooth) {
@@ -93,6 +97,7 @@ export function isConnected(): boolean {
 }
 
 export async function disconnect(): Promise<void> {
+  updater.abortFirmwareUpdate(new Error('Firmware update cancelled by disconnect'));
   if (device) {
     connectionGeneration++;
     connectionReady = false;
@@ -117,6 +122,7 @@ export async function disconnect(): Promise<void> {
  * Cached characteristic objects may still deliver events after disconnection.
  */
 function detachCharacteristicListeners(): void {
+  firmwareOnConnection = undefined;
   if (deviceInfoCharacteristic) deviceInfo.cancelDeviceInfoRequests(deviceInfoCharacteristic);
   sensorStreamCharacteristic?.removeEventListener('characteristicvaluechanged', sensorStream.handleStreamResponse);
   pythonCharacteristic?.removeEventListener('characteristicvaluechanged', python.handlePythonResponse);
@@ -211,11 +217,15 @@ async function connect(generation = connectionGeneration) {
     await negotiateMTU(deviceInfoCharacteristic);
 
     pythonCharacteristic = await gattCall(() => mainService.getCharacteristic(PYTHON_CHARACTERISTIC_UUID));
-    pythonCharacteristic.addEventListener('characteristicvaluechanged', python.handlePythonResponse);
+    if (!updater.ownsDevice(device)) { // OTA_LEGACY_1_10_4
+      pythonCharacteristic.addEventListener('characteristicvaluechanged', python.handlePythonResponse);
+    } // OTA_LEGACY_1_10_4
     await startNotifications(pythonCharacteristic);
 
     stdOutCharacteristic = await gattCall(() => mainService.getCharacteristic(STD_OUT_CHARACTERISTIC_UUID));
-    stdOutCharacteristic.addEventListener('characteristicvaluechanged', handleStdOutResponse);
+    if (!updater.ownsDevice(device)) { // OTA_LEGACY_1_10_4
+      stdOutCharacteristic.addEventListener('characteristicvaluechanged', handleStdOutResponse);
+    } // OTA_LEGACY_1_10_4
     await startNotifications(stdOutCharacteristic);
 
     audioCharacteristic = await gattCall(() => mainService.getCharacteristic(AUDIO_CHARACTERISTIC_UUID));
@@ -231,18 +241,19 @@ async function connect(generation = connectionGeneration) {
     // A successful native connect/subscribe is insufficient after link loss.
     // Confirm that request/reply traffic reaches the new objects before clients
     // resume polling or streaming. A failed check stays in the reconnect loop.
-    const firmwareInfo = resetNotifications
-      ? await deviceInfo.getFirmwareInfo(deviceInfoCharacteristic)
-      : undefined;
+    // Enqueue this exchange before connected-event handlers can start sensors.
+    const firmwareInfo = getConnectionFirmware();
+    if (resetNotifications) await firmwareInfo;
 
     ensureCurrentConnection();
     notificationsNeedReset = false;
     connectionReady = true;
-    dispatchConnectedEvent(true);
+    readyConnections.dispatchEvent(new Event('ready'));
+    if (!updater.ownsDevice(device)) dispatchConnectedEvent(true);
 
     console.log("✅ Connected to Thymio 3 !");
 
-    checkFirmwareCompatibilityInBackground(deviceInfoCharacteristic, firmwareInfo);
+    checkFirmwareCompatibilityInBackground(firmwareInfo);
   } else {
     throw new Error("Bluetooth GATT is not available.")
   }
@@ -282,21 +293,24 @@ async function connectGattWithTimeout(gatt: BluetoothRemoteGATTServer): Promise<
   }
 }
 
-function checkFirmwareCompatibilityInBackground(
-  deviceInfoChar: BluetoothRemoteGATTCharacteristic,
-  knownFirmwareInfo?: FirmwareInfo
-): void {
-  void (async () => {
-    try {
-      const firmwareInfo = knownFirmwareInfo ?? await deviceInfo.getFirmwareInfo(deviceInfoChar);
-      await checkFirmwareCompatibility(firmwareInfo.esp32_ver);
-    } catch (error) {
-      console.warn("[Thymio 3 API] Firmware compatibility check failed:", error);
-    }
-  })();
+function getConnectionFirmware(): Promise<FirmwareInfo> {
+  if (!device?.gatt?.connected) return Promise.reject(new Error('Bluetooth GATT server is not connected'));
+  if (!firmwareOnConnection) {
+    const read = deviceInfo.getFirmwareInfo(deviceInfoCharacteristic);
+    firmwareOnConnection = read;
+    void read.catch(() => { if (firmwareOnConnection === read) firmwareOnConnection = undefined; });
+  }
+  return firmwareOnConnection;
 }
 
-function onDisconnected() {
+function checkFirmwareCompatibilityInBackground(read: Promise<FirmwareInfo>): void {
+  void read.then(info => checkFirmwareCompatibility(info.esp32_ver)).catch(error => {
+    console.warn("[Thymio 3 API] Firmware compatibility check failed:", error);
+  });
+}
+
+function onDisconnected(event: Event) {
+  if (event.currentTarget !== device) return;
   connectionReady = false;
   notificationsNeedReset = true;
   connectionGeneration++;
@@ -343,6 +357,7 @@ async function retryConnection(generation: number) {
   console.log(`❌ Failed to reconnect after ${attempts} attempts`);
 
   // Disconnect and prompt for manual reconnection if automatic reconnection fails.
+  updater.abortFirmwareUpdate(new Error('Could not reconnect to the firmware update device'));
   await disconnect();
   dispatchManualReconnectionEvent();
 }
@@ -413,42 +428,53 @@ export async function stopSensorStreaming(): Promise<void> {
 
 //// FIRMWARE UPDATE
 
+const firmwareConnection: updater.FirmwareUpdateConnection = {
+  get device() { return device; },
+  get generation() { return connectionGeneration; },
+  readyEvents: readyConnections,
+  isConnected,
+  prepareForUpload,
+  getFirmwareInfo: getConnectionFirmware,
+  restoreServices: connect,
+  getPythonConnection: () => ({ python: pythonCharacteristic, stdout: stdOutCharacteristic }), // OTA_LEGACY_1_10_4
+  announceReady() {
+    pythonCharacteristic.addEventListener('characteristicvaluechanged', python.handlePythonResponse); // OTA_LEGACY_1_10_4
+    stdOutCharacteristic.addEventListener('characteristicvaluechanged', handleStdOutResponse); // OTA_LEGACY_1_10_4
+    dispatchConnectedEvent(true);
+  },
+};
+
 export async function isNewerFirmwareAvailable(
   options?: updater.FirmwareUpdateOptions
 ): Promise<boolean> {
-  const localVersion = (await deviceInfo.getFirmwareInfo(deviceInfoCharacteristic)).esp32_ver;
+  const localVersion = (await getConnectionFirmware()).esp32_ver;
   return await updater.isNewerFirmwareAvailable(localVersion, options);
 }
 
 export async function getNewFirmware(
   options?: updater.FirmwareUpdateOptions
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const localVersion = (await deviceInfo.getFirmwareInfo(deviceInfoCharacteristic)).esp32_ver;
+  const localVersion = (await getConnectionFirmware()).esp32_ver;
   return await updater.getNewFirmware(localVersion, options);
 }
 
 export async function updateFirmware(
   options?: updater.FirmwareUpdateOptions
 ): Promise<void> {
-  const firmware = await getNewFirmware(options);
-  return await uploadFirmware(firmware);
+  return updater.runFirmwareUpdate(firmwareConnection, async signal => {
+    const { esp32_ver } = await getConnectionFirmware();
+    return updater.getFirmwareUpdate(esp32_ver, options, signal);
+  });
 }
 
 //// OTA CHARACTERISTIC
 
-export async function uploadFirmware(
-  firmware: Uint8Array<ArrayBuffer>
-): Promise<void> {
-  await stopMainBluetoothServices();
-
-  return await ota.uploadFirmware(
-    getConnectedServer(),
-    firmware
-  );
+export async function uploadFirmware(firmware: Uint8Array<ArrayBuffer>): Promise<void> {
+  return updater.runFirmwareUpdate(firmwareConnection, async () => ({ firmware }));
 }
 
 export async function stopFirmwareUpload(): Promise<void> {
-  return await runPriorityBluetoothCall(() => ota.stopFirmwareUpload());
+  return updater.stopFirmwareUpload();
 }
 
 //// AUDIO CHARACTERISTIC
@@ -559,7 +585,7 @@ export async function freeMemory(): Promise<void> {
  * Get the device firmware info.
  */
 export async function getFirmwareInfo(): Promise<FirmwareInfo> {
-  return await deviceInfo.getFirmwareInfo(deviceInfoCharacteristic);
+  return { ...await getConnectionFirmware() };
 }
 
 /**
@@ -588,7 +614,13 @@ function getConnectedServer(): BluetoothRemoteGATTServer {
   return server;
 }
 
-async function stopMainBluetoothServices(): Promise<void> {
+async function prepareForUpload(signal: AbortSignal): Promise<BluetoothRemoteGATTServer> {
+  const generation = connectionGeneration;
+  function checkConnection() {
+    signal.throwIfAborted();
+    if (generation !== connectionGeneration) throw new Error('Bluetooth connection changed during OTA setup');
+  }
+  checkConnection();
   try {
     await sensorStream.stopSensorStreaming(sensorStreamCharacteristic);
   } catch (error) {
@@ -625,6 +657,7 @@ async function stopMainBluetoothServices(): Promise<void> {
   ];
 
   for (const { label, characteristic, handler } of characteristics) {
+    checkConnection();
     if (!characteristic) continue;
 
     if (handler) {
@@ -632,9 +665,15 @@ async function stopMainBluetoothServices(): Promise<void> {
     }
 
     try {
-      await runPriorityBluetoothCall(() => characteristic.stopNotifications());
+      await runPriorityBluetoothCall(() => {
+        checkConnection();
+        return characteristic.stopNotifications();
+      });
     } catch (error) {
       console.warn(`[Thymio 3 API] Could not stop ${label} notifications before OTA:`, error);
     }
   }
+
+  checkConnection();
+  return getConnectedServer();
 }

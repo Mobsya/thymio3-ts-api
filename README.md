@@ -212,6 +212,9 @@ An unavailable release or a selected release without exactly one application ass
 The downloaded application's byte length and SHA-256 checksum must match the catalog before bytes are returned or Bluetooth OTA starts.
 Verification requires Web Crypto, available on HTTPS pages and localhost. Catalog, download, and verification failures reject the update before Bluetooth services are stopped.
 
+Both automatic and manual updates start with large writes. If a large-write transfer is interrupted, the API reconnects to the same robot if needed and retries the image once with writes of at most 122 bytes. Progress returns to zero when the retry starts.
+Firmware 1.10.4 can retain an incomplete sector across reconnects, so recovery after data transfer begins reboots the ESP32 and clears any unsaved program in RAM. A failed size probe can be retried without this reboot. <!-- OTA_LEGACY_1_10_4 -->
+
 ### Manual OTA updates
 
 `thymio.uploadFirmware(firmware)` - upload the OTA update file, which will install itself on the robot and reboot it upon completion\
