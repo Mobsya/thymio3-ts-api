@@ -10,6 +10,7 @@ const DOWNLOAD_OPTIONS: RequestInit = {
 };
 
 export interface FirmwareUpdateOptions {
+  expectedVersion?: string;
   includePrereleases?: boolean;
 }
 
@@ -87,11 +88,15 @@ export async function isNewerFirmwareAvailable(
   localVersion: string,
   options: FirmwareUpdateOptions = {}
 ): Promise<boolean> {
-  const latestRelease = await getLatestRelease(options);
+  return (await getNewFirmwareVersion(localVersion, options)) !== null;
+}
 
-  const remoteVersion = latestRelease.version;
-
-  return isNewerVersion(remoteVersion, localVersion);
+export async function getNewFirmwareVersion(
+  localVersion: string,
+  options: FirmwareUpdateOptions = {}
+): Promise<string | null> {
+  const { version } = await getLatestRelease(options);
+  return isNewerVersion(version, localVersion) ? version : null;
 }
 
 export async function getNewFirmware(
@@ -107,6 +112,10 @@ export async function getFirmwareUpdate(
   signal?: AbortSignal,
 ): Promise<{ firmware: Uint8Array<ArrayBuffer>; version: string }> {
   const latestRelease = await getLatestRelease(options, signal);
+
+  if (options.expectedVersion !== undefined && options.expectedVersion !== latestRelease.version) {
+    throw new Error('The available firmware version changed. Check for updates again.');
+  }
 
   if (isNewerVersion(latestRelease.version, localVersion)) {
     return { firmware: await downloadFirmware(latestRelease.asset, signal), version: latestRelease.version };

@@ -451,6 +451,13 @@ export async function isNewerFirmwareAvailable(
   return await updater.isNewerFirmwareAvailable(localVersion, options);
 }
 
+export async function getNewFirmwareVersion(
+  options?: updater.FirmwareUpdateOptions
+): Promise<string | null> {
+  const localVersion = (await deviceInfo.getFirmwareInfo(deviceInfoCharacteristic)).esp32_ver;
+  return await updater.getNewFirmwareVersion(localVersion, options);
+}
+
 export async function getNewFirmware(
   options?: updater.FirmwareUpdateOptions
 ): Promise<Uint8Array<ArrayBuffer>> {
