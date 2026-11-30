@@ -88,6 +88,7 @@ describe('OTA firmware upload', () => {
 
   it('uses write-with-response compat mode when write-without-response is unavailable', async () => {
     const { uploadFirmware } = await import('../src/ota');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const commandCharacteristic = new FakeBluetoothCharacteristic({
       onWriteWithResponse: (data, characteristic) => {
@@ -114,10 +115,67 @@ describe('OTA firmware upload', () => {
 
     await uploadFirmware(server.asBluetoothServer(), new Uint8Array([1, 2, 3]));
 
+    expect(log).toHaveBeenCalledWith('[Thymio 3 API] OTA upload selected a maximum packet size of 500 bytes (write with response)');
     expect(firmwareCharacteristic.writesWithoutResponse).toEqual([]);
     expect(firmwareCharacteristic.writesWithResponse.map(bytesOf)).toEqual([
       [0x00, 0x00, 0xff, 0x01, 0x02, 0x03, 0x31, 0x61],
     ]);
+  });
+
+  it.each([118, 119, 4096 + 118, 4096 + 119])('fits the entire CRC in capped writes for %i bytes', async length => {
+    vi.useFakeTimers();
+    const { uploadFirmware } = await import('../src/ota');
+    const image = Uint8Array.from({ length }, (_, i) => i % 251);
+    const { server, data } = makeTransferPeer(122);
+    const done = uploadFirmware(server.asBluetoothServer(), image, { smallPackets: true });
+    await vi.advanceTimersByTimeAsync(1500);
+    await done;
+    const parts = data.writesWithoutResponse.slice(1);
+    expect(Math.max(...data.writeWithoutResponseAttempts.map(p => p.length))).toBeLessThanOrEqual(122);
+    const reconstructed = parts.flatMap(p => Array.from(p.subarray(3, p[2] === 255 ? -2 : undefined)));
+    expect(new Uint8Array(reconstructed)).toEqual(image);
+    for (const p of parts.filter(p => p[2] === 255)) {
+      const view = new DataView(p.buffer);
+      const start = view.getUint16(0, true) * 4096;
+      expect(view.getUint16(p.length - 2, true)).toBe(crc16_ccitt(image.subarray(start, start + 4096)));
+    }
+  });
+
+  it('fits a 4 KiB sector in 20-byte writes without using the final marker as a sequence number', async () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { uploadFirmware } = await import('../src/ota');
+    const { server, data } = makeTransferPeer(20);
+    const done = uploadFirmware(server.asBluetoothServer(), new Uint8Array(4096), { smallPackets: true });
+    await vi.advanceTimersByTimeAsync(1500);
+    await done;
+    expect(data.writeWithoutResponseAttempts.slice(0, 3).map(p => p.length)).toEqual([122, 23, 20]);
+    expect(log.mock.calls.filter(([message]) => String(message).includes('packet size'))).toEqual([
+      ['[Thymio 3 API] OTA retry selected a maximum packet size of 20 bytes (write without response)'],
+    ]);
+    const parts = data.writesWithoutResponse.slice(1);
+    expect(parts.every(p => p.length <= 20)).toBe(true);
+    expect(parts.slice(0, -1).every((p, i) => p[2] === i)).toBe(true);
+    expect(parts.at(-1)![2]).toBe(255);
+    expect(parts.reduce((sum, p) => sum + p.length - 3, -2)).toBe(4096);
+  });
+
+  it('waits for the matching STOP ACK before a patched receiver is probed and restarted', async () => {
+    vi.useFakeTimers();
+    const { uploadFirmware } = await import('../src/ota');
+    const { server, command, data } = makeTransferPeer(122);
+    const ack = command.onWriteWithResponse!;
+    command.onWriteWithResponse = (_bytes, ch) => ch.emitValue(commandAckPacket(CMD_FLASH));
+    const done = uploadFirmware(server.asBluetoothServer(), new Uint8Array(118), { smallPackets: true, stopBeforeStart: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(command.writesWithResponse.map(commandOf)).toEqual([CMD_STOP]);
+    expect(data.writeWithoutResponseAttempts).toHaveLength(0);
+    command.onWriteWithResponse = ack;
+    command.emitValue(commandAckPacket(CMD_STOP));
+    await vi.advanceTimersByTimeAsync(1000);
+    await done;
+    expect(command.writesWithResponse.map(commandOf)).toEqual([CMD_STOP, CMD_FLASH, CMD_STOP]);
+    expect(data.writeWithoutResponseAttempts[0]!.length).toBe(122);
   });
 
   it('rejects stop requests before the OTA command characteristic is connected', async () => {
@@ -126,7 +184,7 @@ describe('OTA firmware upload', () => {
     await expect(stopFirmwareUpload()).rejects.toThrow('OTA command characteristic is not connected');
   });
 
-  it('cleans OTA state and sends one stop command when upload is cancelled', async () => {
+  it('cleans OTA state and sends one stop command when cancelled before the final sector', async () => {
     const { uploadFirmware, stopFirmwareUpload } = await import('../src/ota');
     const commandCharacteristic = new FakeBluetoothCharacteristic({
       onWriteWithResponse: (data, characteristic) => {
@@ -148,7 +206,7 @@ describe('OTA firmware upload', () => {
       ],
     ]));
 
-    const upload = uploadFirmware(server.asBluetoothServer(), new Uint8Array([1, 2, 3]));
+    const upload = uploadFirmware(server.asBluetoothServer(), new Uint8Array(4097));
     await waitForCondition(() => {
       expect(firmwareCharacteristic.writesWithoutResponse.length).toBeGreaterThan(1);
     });
@@ -245,4 +303,21 @@ function firmwareAckPacket(sector: number, response: number): Uint8Array {
   view.setUint16(2, response, true);
 
   return packet;
+}
+
+function makeTransferPeer(limit: number) {
+  const command = new FakeBluetoothCharacteristic({
+    onWriteWithResponse: (bytes, ch) => ch.emitValue(commandAckPacket(commandOf(bytes))),
+  });
+  const data = new FakeBluetoothCharacteristic({
+    writeWithoutResponse: true,
+    maxWriteWithoutResponseBytes: limit,
+    onWriteWithoutResponse: (bytes, ch) => {
+      if (bytes[2] === 255) ch.emitValue(firmwareAckPacket(new DataView(bytes.buffer).getUint16(0, true), 0));
+    },
+  });
+  const server = new FakeBluetoothServer(new Map([[OTA_SERVICE_UUID, new FakeBluetoothService(new Map([
+    [OTA_COMMAND_CHARACTERISTIC_UUID, command], [OTA_FIRMWARE_CHARACTERISTIC_UUID, data],
+  ]))]]));
+  return { server, command, data };
 }

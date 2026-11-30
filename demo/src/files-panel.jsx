@@ -1,142 +1,195 @@
-import { useEffect, useRef, useState } from "react";
-import ProgressBar from "./progress-bar";
-import { clampInt } from "./utils";
-import "./files-panel.css";
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { session, useSession } from './use-session';
+import { Confirm } from './ui';
+import FileDropZone from './file-drop-zone';
+import { formatBytes } from './utils';
+import './files-panel.css';
 
-function getThymio() {
-  return window.thymio;
+function FlashUsage({ listing, free }) {
+  const stored = listing?.reduce((sum, row) => sum + row.size, 0);
+  const total = Number.isFinite(stored) && Number.isFinite(free) ? stored + free : 0;
+  const amounts = `Stored files ${formatBytes(stored)}, free ${formatBytes(free)}`;
+
+  return <div className="flash-usage" role="group" aria-label="Flash storage">
+    <div className="flash-amounts">
+      <span>Stored files <strong>{formatBytes(stored)}</strong></span>
+      <span>Free <strong>{formatBytes(free)}</strong></span>
+    </div>
+    {total > 0
+      ? <div className="flash-track measured" role="meter" aria-label="Flash storage used by listed files"
+          aria-valuemin={0} aria-valuemax={total} aria-valuenow={stored} aria-valuetext={amounts}>
+          <div className="flash-used" style={{ width: `${100 * stored / total}%` }} />
+        </div>
+      : <div className="flash-track" aria-hidden="true" />}
+  </div>;
 }
 
-export default function FilesPanel() {
-  const fileUploadRef = useRef(null);
-  const [fileProgress, setFileProgress] = useState(0);
-  const [fileDownloadName, setFileDownloadName] = useState("");
-  const [filename, setFilename] = useState("");
-  const [fileList, setFileList] = useState("Waiting for file listings...");
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadStatus, setUploadStatus] = useState("");
-  const [uploadError, setUploadError] = useState("");
+function TransferProgress({ progress }) {
+  return <label className="progress-label">Transfer · {Math.round(progress)}%
+    <progress value={progress} max="100" />
+  </label>;
+}
+
+export default function FilesPanel({ disabled, active, flashFree }) {
+  const s = useSession();
+  const [listing, setListing] = useState(null);
+  const [file, setFile] = useState(null);
+  const [uploadedName, setUploadedName] = useState(null);
+  const [transfer, setTransfer] = useState(null);
+  const [confirmation, setConfirmation] = useState(null);
+  const loadedConnection = useRef(false);
+  const connected = s.connection === 'connected';
+  const nameTooLong = uploadedName !== null && new TextEncoder().encode(uploadedName).length > 29;
+
+  const readListing = useCallback(async (api, valid) => {
+    try {
+      const rows = await api.listFiles();
+      if (valid()) setListing(rows);
+    } catch (error) {
+      if (valid()) setListing(null);
+      throw error;
+    }
+  }, []);
+  const refresh = useCallback(() => session.perform('Refresh files', readListing), [readListing]);
 
   useEffect(() => {
-    const onFileProgress = (event) => setFileProgress(clampInt(event.detail?.percentage ?? 0, 0, 100));
+    if (!connected) {
+      loadedConnection.current = false;
+      return;
+    }
+    if (!active || disabled || loadedConnection.current) return;
+    loadedConnection.current = true;
+    void refresh();
+  }, [connected, active, disabled, refresh]);
 
-    document.addEventListener("thymio-file-upload-progress", onFileProgress);
-    document.addEventListener("thymio-file-download-progress", onFileProgress);
-
-    return () => {
-      document.removeEventListener("thymio-file-upload-progress", onFileProgress);
-      document.removeEventListener("thymio-file-download-progress", onFileProgress);
-    };
+  useEffect(() => {
+    function reset(event) {
+      if (event.detail) return;
+      loadedConnection.current = false;
+      setListing(null);
+      setUploadedName(null);
+      setTransfer(null);
+      setConfirmation(null);
+    }
+    document.addEventListener('thymio-connected', reset);
+    return () => document.removeEventListener('thymio-connected', reset);
   }, []);
 
-  async function uploadFile() {
-    const t = getThymio();
-    const file = fileUploadRef.current?.files?.[0];
-    if (isUploading) return;
-    if (!t?.uploadFile) return setUploadError("The file upload API is unavailable. Reload the page and try again.");
-    if (!file) return alert("Pick a file first");
-    setFileProgress(0);
-    setUploadError("");
-    setUploadStatus(`Uploading ${file.name} (${file.size} bytes)…`);
-    setIsUploading(true);
+  function selectFile(nextFile) {
+    if (!nextFile) return;
+    setFile(nextFile);
+    setTransfer(null);
+  }
+
+  async function trackTransfer(direction, valid, action) {
+    const eventName = `thymio-file-${direction}-progress`;
+    const update = progress => {
+      if (valid()) setTransfer({ direction, progress });
+    };
+    const onProgress = event => update(Math.max(0, Math.min(100, event.detail.percentage)));
+    update(0);
+    document.addEventListener(eventName, onProgress);
     try {
-      await t.uploadFile(file);
-      setUploadStatus("Upload confirmed by the robot. The file is in RAM; use Save file to keep it in storage.");
+      const result = await action();
+      update(100);
+      return result;
     } catch (error) {
-      setUploadStatus("");
-      setUploadError(error instanceof Error ? error.message : String(error));
+      if (valid()) setTransfer(null);
+      throw error;
     } finally {
-      setIsUploading(false);
+      document.removeEventListener(eventName, onProgress);
     }
   }
 
-  async function downloadFile() {
-    const t = getThymio();
-    if (!t?.downloadFile) return;
-    if (!fileDownloadName.trim()) return alert("Enter a filename to download");
-    setFileProgress(0);
-    const res = await t.downloadFile(fileDownloadName.trim());
-    console.log(res);
+  function upload() {
+    if (!file) return;
+    return session.perform('Upload file', async (api, valid) => {
+      setUploadedName(null);
+      await trackTransfer('upload', valid, () => api.uploadFile(file));
+      if (valid()) setUploadedName(file.name);
+    });
   }
 
-  async function saveFile() {
-    const t = getThymio();
-    if (!t?.saveFile) return;
-    if (!filename.trim()) return alert("Enter a filename");
-    await t.saveFile(filename.trim());
+  function save() {
+    return session.perform('Save file', async (api, valid) => {
+      await api.saveFile(uploadedName);
+      if (!valid()) return;
+      setUploadedName(null);
+      await readListing(api, valid);
+    });
   }
 
-  async function deleteFile() {
-    const t = getThymio();
-    if (!t?.deleteFile) return;
-    if (!filename.trim()) return alert("Enter a filename");
-    await t.deleteFile(filename.trim());
+  function download(name) {
+    return session.perform('Download file', async (api, valid) => {
+      const bytes = await trackTransfer('download', valid, () => api.downloadFile(name));
+      if (!valid()) return;
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
   }
 
-  async function eraseAllFiles() {
-    const t = getThymio();
-    if (!t?.eraseAllFiles) return;
-    await t.eraseAllFiles();
+  function remove(name) {
+    return session.perform(name ? 'Delete file' : 'Erase files', async (api, valid) => {
+      if (name) await api.deleteFile(name);
+      else await api.eraseAllFiles();
+      if (valid()) await readListing(api, valid);
+    });
   }
 
-  async function freeMemory() {
-    const t = getThymio();
-    if (!t?.freeMemory) return;
-    await t.freeMemory();
+  function freeRam() {
+    return session.perform('Free RAM', async (api, valid) => {
+      await api.freeMemory();
+      if (valid()) setUploadedName(null);
+    });
   }
 
-  async function listFiles() {
-    const t = getThymio();
-    if (!t?.listFiles) return;
-    const list = await t.listFiles();
-    setFileList(JSON.stringify(list, null, 2));
-  }
-
-  return (
-    <div className="compact-group files-panel">
-      <div className="grid-title">Files</div>
-      <div className="row wrap">
-        <input ref={fileUploadRef} type="file" disabled={isUploading} />
-        <button onClick={uploadFile} disabled={isUploading}>{isUploading ? "Uploading…" : "Upload file"}</button>
-      </div>
-      {uploadStatus ? <div role="status" className="file-upload-status">{uploadStatus}</div> : null}
-      {uploadError ? <div role="alert" className="error-box">{uploadError}</div> : null}
-
-      <div className="row wrap">
-        <input
-          type="text"
-          value={fileDownloadName}
-          onChange={(e) => setFileDownloadName(e.target.value)}
-          placeholder="filename to download"
-        />
-        <button onClick={downloadFile} disabled={isUploading}>Download file</button>
-      </div>
-
-      <div className="subhead">Upload/Download progress</div>
-      <ProgressBar value={fileProgress} />
-
-      <div className="row wrap">
-        <input
-          type="text"
-          value={filename}
-          onChange={(e) => setFilename(e.target.value)}
-          placeholder="filename"
-        />
-        <button onClick={saveFile} disabled={isUploading}>Save file</button>
-        <button className="secondary" onClick={deleteFile} disabled={isUploading}>
-          Delete file
-        </button>
-        <button className="secondary" onClick={eraseAllFiles} disabled={isUploading}>
-          Erase all files
-        </button>
-        <button className="secondary" onClick={freeMemory} disabled={isUploading}>
-          Free memory
-        </button>
-        <button className="secondary" onClick={listFiles} disabled={isUploading}>
-          List files
-        </button>
-      </div>
-      <pre className="pre compact-pre">{fileList}</pre>
+  return <div className="files-panel">
+    <div className="section-heading">
+      <h2>Files</h2>
+      <button className="secondary" disabled={disabled} onClick={refresh}>Refresh</button>
     </div>
-  );
+    <section aria-labelledby="stored-files-heading">
+      <div className="section-heading">
+        <h3 id="stored-files-heading">Stored files</h3>
+        <span className="muted">{listing ? `${listing.length} ${listing.length === 1 ? 'file' : 'files'}` : 'Not loaded'}</span>
+      </div>
+      {listing?.length ? <div className="file-list">
+        {listing.map(row => <div className="file-row" key={row.name}>
+          <div><strong>{row.name}</strong><small>{row.size.toLocaleString()} bytes</small></div>
+          <div className="row">
+            <button className="secondary" disabled={disabled} onClick={() => download(row.name)}>Download</button>
+            <button className="danger-quiet" disabled={disabled} onClick={() => setConfirmation({ name: row.name })}>Delete</button>
+          </div>
+        </div>)}
+      </div> : <div className="empty-state">{listing ? 'No files in robot storage.' : 'Connect a robot and refresh to view stored files.'}</div>}
+      <FlashUsage listing={listing} free={flashFree} />
+      <div className="row wrap">
+        <button className="danger-quiet" disabled={disabled} onClick={() => setConfirmation({ name: null })}>Delete all files</button>
+        <button className="secondary" disabled={disabled} onClick={freeRam}>Free RAM</button>
+      </div>
+      {transfer?.direction === 'download' && <TransferProgress progress={transfer.progress} />}
+    </section>
+    <section className="upload-card" aria-labelledby="file-upload-heading">
+      <h3 id="file-upload-heading">Upload file</h3>
+      <FileDropZone file={file} onSelect={selectFile} disabled={disabled} />
+      <div className="row wrap">
+        <button disabled={disabled || !file} onClick={upload}>Upload file</button>
+        <button className="secondary" disabled={disabled || !uploadedName || nameTooLong}
+          aria-describedby={uploadedName ? 'pending-file-name' : undefined} onClick={save}>Save to storage</button>
+        <span className="muted pending-file" id="pending-file-name" role="status">{uploadedName && `In RAM: ${uploadedName}`}</span>
+      </div>
+      {nameTooLong && <p>Rename the local file to fit within 29 UTF-8 bytes, then upload it again to save it.</p>}
+      {transfer?.direction === 'upload' && <TransferProgress progress={transfer.progress} />}
+    </section>
+    {confirmation && <Confirm title={confirmation.name ? `Delete ${confirmation.name}?` : 'Delete all stored files?'}
+      onClose={() => setConfirmation(null)} onConfirm={() => remove(confirmation.name)}>
+      This permanently removes {confirmation.name ? 'this file' : 'all files'} from robot storage.
+    </Confirm>}
+  </div>;
 }

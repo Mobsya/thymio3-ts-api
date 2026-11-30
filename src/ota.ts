@@ -7,7 +7,7 @@ import {
 } from "./constants";
 import { crc16_ccitt, delay, type UploadProgress } from "./utils";
 
-const FIRMWARE_SECTOR_SIZE = 4096; // 4KB;
+const FIRMWARE_SECTOR_SIZE = 4096;
 
 const CMD_FLASH = 0x0001;
 const CMD_STOP = 0x0002;
@@ -23,342 +23,256 @@ const FW_RESPONSE_INDEX_ERROR = 0x0002;
 const FW_RESPONSE_PAYLOAD_LENGTH_ERROR = 0x0003;
 const FW_RESPONSE_CANNOT_START_OTA = 0x0005;
 
-const COMMAND_TIMEOUT_MS = 15000;
-const SECTOR_TIMEOUT_MS = 15000;
+const ACK_TIMEOUT_MS = 15_000;
 const MAX_SECTOR_RETRIES = 3;
+const SMALL_WRITE_LIMIT = 122;
 
-type CommandStatus = -2 | -1 | 0 | 1;
-type FirmwareStatus = -1 | 0 | 1;
+type FailurePhase = 'probe' | 'transfer' | 'installation';
 
-let commandStatus: CommandStatus = 0;
-let commandErrorMessage = "";
-let expectedCommand: number | undefined;
-let firmwareStatus: FirmwareStatus = 0;
-let expectedSector = 0;
-let abortRequested = false;
-let abortStopCommandSent = false;
-let uploadInProgress = false;
-let otaServer: BluetoothRemoteGATTServer | undefined;
-let otaFirmwareCharacteristic: BluetoothRemoteGATTCharacteristic | undefined;
-let otaCommandCharacteristic: BluetoothRemoteGATTCharacteristic | undefined;
+class OTARejection extends Error {}
+class OTATimeout extends Error {}
 
-export async function uploadFirmware(
-  server: BluetoothRemoteGATTServer,
-  firmware: Uint8Array<ArrayBuffer>
-): Promise<void> {
-
-  const total = firmware.length;
-  let commandCharacteristic: BluetoothRemoteGATTCharacteristic | undefined;
-  let firmwareCharacteristic: BluetoothRemoteGATTCharacteristic | undefined;
-  let stopCommandSent = false;
-
-  prepareOTAState();
-  try {
-    const otaCharacteristics = await connectToOTAService(server);
-    commandCharacteristic = otaCharacteristics.commandCharacteristic;
-    firmwareCharacteristic = otaCharacteristics.firmwareCharacteristic;
-
-    throwIfDisconnected();
-    if (abortRequested) throw new Error("Firmware upload aborted");
-
-    const mtuPayloadSize = await probeMTUPayloadSize(firmwareCharacteristic);
-
-    resetCommandState(CMD_FLASH);
-    await sendStartCommand(commandCharacteristic, total);
-
-    try {
-      await waitForCommand(COMMAND_TIMEOUT_MS);
-    } catch (error) {
-      if (abortRequested) {
-        throw new Error("Firmware upload aborted");
-      }
-      throw new Error(`OTA start failed: ${getErrorMessage(error)}`);
-    }
-
-    // ── Send firmware sector by sector ──
-    // Strategy: send all packets of a sector as fast as possible (burst),
-    // then wait for ACK. If CRC error or timeout → retry the sector (max 3x).
-    // This is fast on all platforms and self-healing on lossy BLE connections.
-
-    let writtenSize = 0;
-    const totalSectors = Math.ceil(total / FIRMWARE_SECTOR_SIZE);
-    let lastProgressAt = Date.now();
-    let lastWrittenSize = 0;
-
-    while (writtenSize < total && !abortRequested) {
-      const sector = firmware.slice(writtenSize, writtenSize + FIRMWARE_SECTOR_SIZE);
-      if (sector.length === 0) break;
-
-      const sectorIndex = Math.floor(writtenSize / FIRMWARE_SECTOR_SIZE);
-
-      // Pre-build all packets for this sector so we can resend quickly on retry
-      const packets = buildSectorPackets(sector, sectorIndex, mtuPayloadSize);
-      let success = false;
-
-      for (let attempt = 0; attempt < MAX_SECTOR_RETRIES && !abortRequested; attempt++) {
-        if (attempt > 0) {
-          await delay(200);
-        }
-
-        // Reset ACK state before sending last packet
-        firmwareStatus = 0;
-        expectedSector = sectorIndex;
-
-        // Send all packets in burst — writeValueWithoutResponse is fire-and-forget
-        for (let i = 0; i < packets.length && !abortRequested; i++) {
-          throwIfDisconnected();
-          await bleWrite(firmwareCharacteristic, packets[i]!);
-          if (i % 8 === 7) {
-            await delay(0);
-          }
-        }
-
-        if (abortRequested) break;
-
-        // Wait for sector ACK
-        const firmwareOk = await waitForFirmware(SECTOR_TIMEOUT_MS);
-        if (firmwareOk) {
-          success = true;
-          break;
-        }
-      }
-
-      if (abortRequested) break;
-
-      if (!success) {
-        throw new Error(`Sector ${sectorIndex} failed after ${MAX_SECTOR_RETRIES} attempts`);
-      }
-
-      writtenSize += sector.length;
-      const now = Date.now();
-      const elapsed = (now - lastProgressAt) / 1000;
-      const bytesSinceLastProgress = writtenSize - lastWrittenSize;
-      const speed = elapsed > 0 ? bytesSinceLastProgress / elapsed : 0;
-      const etaSeconds = speed > 0 ? (total - writtenSize) / speed : undefined;
-
-      dispatchProgress({
-        uploadedPackets: sectorIndex + 1,
-        totalPackets: totalSectors,
-        percentage: total === 0 ? 100 : (writtenSize / total) * 100
-      });
-
-      console.log(
-        `OTA sector ${sectorIndex + 1}/${totalSectors} uploaded (${writtenSize}/${total} bytes, ${formatKilobytesPerSecond(speed)}, ETA ${formatDuration(etaSeconds)})`
-      );
-      lastProgressAt = now;
-      lastWrittenSize = writtenSize;
-    }
-
-    if (abortRequested) {
-      if (!abortStopCommandSent) {
-        await sendStopCommand(commandCharacteristic);
-      }
-      stopCommandSent = true;
-      throw new Error("Firmware upload aborted");
-    }
-
-    resetCommandState(CMD_STOP);
-    await sendStopCommand(commandCharacteristic);
-    stopCommandSent = true;
-
-    try {
-      await waitForCommand(COMMAND_TIMEOUT_MS);
-    } catch (error) {
-      if (abortRequested) {
-        throw new Error("Firmware upload aborted");
-      }
-      throw new Error(`OTA stop failed: ${getErrorMessage(error)}`);
-    }
-
-    await delay(500);
-    server.disconnect();
-  } catch (error) {
-    if (commandCharacteristic && !stopCommandSent && !abortStopCommandSent && isOTAServerConnected()) {
-      try {
-        await sendStopCommand(commandCharacteristic);
-      } catch {
-        // The connection may already be closing after an OTA failure.
-      }
-    }
-    throw error;
-  } finally {
-    await cleanupOTAService();
+export class OTAInterrupted extends Error {
+  constructor(readonly phase: FailurePhase, cause: unknown, readonly finalSectorAcknowledged: boolean) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
   }
+}
+
+export interface AttemptOptions {
+  signal?: AbortSignal;
+  smallPackets?: boolean;
+  stopBeforeStart?: boolean;
+}
+
+/** Bound a native GATT operation, including browsers that never settle a disconnected write. */
+export function waitForOTA<T>(work: Promise<T>, signal: AbortSignal, ms?: number, label = "Firmware operation"): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = ms === undefined ? undefined
+      : setTimeout(() => finish(() => reject(new OTATimeout(`${label} timed out`))), ms);
+    const abort = () => finish(() => reject(signal.reason));
+    function finish(action: () => void) {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      action();
+    }
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    work.then(value => finish(() => resolve(value)), error => finish(() => reject(error)));
+  });
+}
+
+let cancelAttempt: (() => Promise<void>) | undefined;
+
+export function cancelActiveAttempt(): Promise<void> | undefined {
+  return cancelAttempt?.();
 }
 
 export async function stopFirmwareUpload(): Promise<void> {
-  if (!uploadInProgress) {
-    abortRequested = false;
-    throw new Error("OTA command characteristic is not connected");
-  }
-
-  abortRequested = true;
-  if (!otaCommandCharacteristic) {
-    throw new Error("OTA command characteristic is not connected");
-  }
-
-  await sendStopCommand(otaCommandCharacteristic);
-  abortStopCommandSent = true;
+  if (!cancelAttempt) throw new Error('OTA command characteristic is not connected');
+  await cancelAttempt();
 }
 
-async function connectToOTAService(
-  server: BluetoothRemoteGATTServer
-): Promise<{
-  commandCharacteristic: BluetoothRemoteGATTCharacteristic,
-  firmwareCharacteristic: BluetoothRemoteGATTCharacteristic
-}> {
-  if (!server.connected) {
-    throw new Error("Bluetooth GATT server is not connected");
-  }
-
-  otaServer = server;
-  removeOTAEventListeners();
-
-  const otaService = await server.getPrimaryService(OTA_SERVICE_UUID);
-
-  otaFirmwareCharacteristic = await otaService.getCharacteristic(OTA_FIRMWARE_CHARACTERISTIC_UUID);
-  await otaFirmwareCharacteristic.startNotifications();
-  otaFirmwareCharacteristic.addEventListener('characteristicvaluechanged', otaFirmwareNotificationHandler);
-
-  otaCommandCharacteristic = await otaService.getCharacteristic(OTA_COMMAND_CHARACTERISTIC_UUID);
-  await otaCommandCharacteristic.startNotifications();
-  otaCommandCharacteristic.addEventListener('characteristicvaluechanged', otaCommandNotificationHandler);
-
-  return {
-    commandCharacteristic: otaCommandCharacteristic,
-    firmwareCharacteristic: otaFirmwareCharacteristic
-  };
-}
-
-function removeOTAEventListeners(): void {
-  otaFirmwareCharacteristic?.removeEventListener('characteristicvaluechanged', otaFirmwareNotificationHandler);
-  otaCommandCharacteristic?.removeEventListener('characteristicvaluechanged', otaCommandNotificationHandler);
-}
-
-function prepareOTAState(): void {
-  resetCommandState();
-  firmwareStatus = 0;
-  expectedSector = 0;
-  abortRequested = false;
-  abortStopCommandSent = false;
-  uploadInProgress = true;
-}
-
-async function cleanupOTAService(): Promise<void> {
-  const server = otaServer;
-  const firmwareCharacteristic = otaFirmwareCharacteristic;
-  const commandCharacteristic = otaCommandCharacteristic;
-
-  removeOTAEventListeners();
-
-  if (server?.connected) {
-    await Promise.all([
-      stopNotifications(firmwareCharacteristic),
-      stopNotifications(commandCharacteristic),
-    ]);
-  }
-
-  resetCommandState();
-  firmwareStatus = 0;
-  expectedSector = 0;
-  abortRequested = false;
-  abortStopCommandSent = false;
-  uploadInProgress = false;
-  otaServer = undefined;
-  otaFirmwareCharacteristic = undefined;
-  otaCommandCharacteristic = undefined;
-}
-
-async function stopNotifications(
-  characteristic: BluetoothRemoteGATTCharacteristic | undefined
+export async function uploadFirmware(
+  server: BluetoothRemoteGATTServer,
+  firmware: Uint8Array<ArrayBuffer>,
+  options: AttemptOptions = {},
 ): Promise<void> {
+  if (cancelAttempt) throw new Error('Firmware upload already in progress');
+  if (!server.connected) throw new Error('Bluetooth GATT server is not connected');
+  options.signal?.throwIfAborted();
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const linkError = new Error('Bluetooth GATT server disconnected during OTA upload');
+  const abortError = new Error('Firmware upload aborted');
+  const disconnected = () => controller.abort(linkError);
+  const cancel = () => controller.abort(abortError);
+  const device = server.device;
+  device?.addEventListener('gattserverdisconnected', disconnected);
+  options.signal?.addEventListener('abort', cancel);
+  let command: BluetoothRemoteGATTCharacteristic | undefined;
+  let data: BluetoothRemoteGATTCharacteristic | undefined;
+  let started = false;
+  let stopWrite: Promise<void> | undefined;
+  let phase: FailurePhase = 'probe';
+  let finalSectorAcknowledged = false;
+  let writeSize = 0;
+  function checkLink() {
+    if (!server.connected) disconnected();
+    signal.throwIfAborted();
+  }
+  async function io<T>(work: Promise<T>, label: string): Promise<T> {
+    try {
+      const value = await waitForOTA(work, signal, ACK_TIMEOUT_MS, label);
+      checkLink();
+      return value;
+    } catch (error) {
+      // Invalidate the old native operation before a retry can acquire fresh characteristics.
+      if (error instanceof OTATimeout && phase !== 'installation' && server.connected) server.disconnect();
+      throw error;
+    }
+  }
+  function stopOnce(): Promise<void> {
+    if (!command || !server.connected || !started || phase === 'installation') return Promise.resolve();
+    stopWrite ??= waitForOTA(write(command, buildCommand(CMD_STOP)), new AbortController().signal,
+      ACK_TIMEOUT_MS, 'OTA STOP write');
+    return stopWrite;
+  }
+  cancelAttempt = async () => { cancel(); await stopOnce(); };
+
+  async function exchange(
+    characteristic: BluetoothRemoteGATTCharacteristic,
+    statusOf: (value: DataView) => number | undefined,
+    send: () => Promise<void>,
+    label: string,
+  ) {
+    checkLink();
+    let receive!: () => void;
+    const ack = new Promise<number>(resolve => {
+      receive = () => {
+        const status = characteristic.value && statusOf(characteristic.value);
+        if (status !== undefined) resolve(status);
+      };
+    });
+    characteristic.addEventListener('characteristicvaluechanged', receive);
+    try {
+      await send();
+      checkLink();
+      return await io(ack, label);
+    } finally {
+      characteristic.removeEventListener('characteristicvaluechanged', receive);
+    }
+  }
+
+  async function exchangeCommand(id: number, payload?: number[]) {
+    const response = await exchange(command!, value => commandAck(value, id),
+      () => io(write(command!, buildCommand(id, payload)), 'OTA command write'), 'Command ACK');
+    if (response === CMD_RESPONSE_OK) return;
+    if (response === CMD_RESPONSE_SIGNATURE_ERROR) throw new OTARejection('Firmware signature verification failed');
+    if (response === CMD_RESPONSE_NACK) throw new OTARejection('Command rejected');
+    throw new OTARejection(`Command rejected with response 0x${response.toString(16)}`);
+  }
+
   try {
-    await characteristic?.stopNotifications();
-  } catch {
-    // Best-effort cleanup: the robot may already have disconnected or rebooted.
+    const service = await io(server.getPrimaryService(OTA_SERVICE_UUID), 'OTA service discovery');
+    data = await io(service.getCharacteristic(OTA_FIRMWARE_CHARACTERISTIC_UUID), 'OTA firmware discovery');
+    command = await io(service.getCharacteristic(OTA_COMMAND_CHARACTERISTIC_UUID), 'OTA command discovery');
+    for (const characteristic of [data, command]) {
+      // Chromium can retain native subscriptions targeting objects from the failed link.
+      if (options.smallPackets) await io(characteristic.stopNotifications(), 'OTA notification reset');
+      await io(characteristic.startNotifications(), 'OTA subscription');
+    }
+    if (options.stopBeforeStart) await exchangeCommand(CMD_STOP);
+
+    const withoutResponse = data.properties?.writeWithoutResponse;
+    if (withoutResponse) {
+      const smallSizes = [SMALL_WRITE_LIMIT, 23, 20];
+      const sizes = options.smallPackets ? smallSizes : [510, 247, 185, ...smallSizes];
+      for (const size of sizes) {
+        writeSize = size;
+        try {
+          await io(write(data, new Uint8Array(size)), 'OTA size probe');
+          break;
+        } catch (error) {
+          checkLink();
+          if (size === 20 || error instanceof OTATimeout) throw error;
+        }
+      }
+    } else {
+      writeSize = options.smallPackets ? SMALL_WRITE_LIMIT : DEFAULT_MTU;
+    }
+    const attemptLabel = options.smallPackets ? 'retry' : 'upload';
+    console.log(`[Thymio 3 API] OTA ${attemptLabel} selected a maximum packet size of ${writeSize} bytes (write ${withoutResponse ? 'without' : 'with'} response)`);
+
+    const total = firmware.length;
+    started = true;
+    await exchangeCommand(CMD_FLASH, [total & 255, (total >>> 8) & 255, (total >>> 16) & 255, total >>> 24]);
+    const totalSectors = Math.ceil(total / FIRMWARE_SECTOR_SIZE);
+    let lastProgressAt = Date.now();
+    for (let index = 0; index < totalSectors; index++) {
+      const sector = firmware.subarray(index * FIRMWARE_SECTOR_SIZE, (index + 1) * FIRMWARE_SECTOR_SIZE);
+      const packets = buildSectorPackets(sector, index, writeSize);
+      for (let attempt = 1; ; attempt++) {
+        const response = await exchange(data, value => sectorAck(value, index), async () => {
+          for (const [i, packet] of packets.entries()) {
+            checkLink();
+            const finalPacket = index + 1 === totalSectors && i + 1 === packets.length;
+            phase = finalPacket ? 'installation' : 'transfer';
+            await io(write(data!, packet), 'OTA firmware write');
+            if (i % 8 === 7) await delay(0);
+          }
+        }, 'Sector ACK');
+        // A missing ACK leaves the partial-sector offset unknown. Only an
+        // explicit sector rejection permits an in-session retransmission.
+        if (response === FW_RESPONSE_OK) break;
+        if (response === FW_RESPONSE_PAYLOAD_LENGTH_ERROR && writeSize > SMALL_WRITE_LIMIT) {
+          // A length NACK confirms rejection even if this was the last sector.
+          phase = 'transfer';
+          throw new Error(`OTA payload length rejected for sector ${index}`);
+        }
+        if (response === FW_RESPONSE_CANNOT_START_OTA || attempt === MAX_SECTOR_RETRIES) {
+          throw new OTARejection(`Sector ${index}: ${getFirmwareResponseError(response)}`);
+        }
+        await delay(200);
+      }
+      const written = index * FIRMWARE_SECTOR_SIZE + sector.length;
+      finalSectorAcknowledged = written === total;
+      dispatchProgress({ uploadedPackets: index + 1, totalPackets: totalSectors, percentage: written / total * 100 });
+      const now = Date.now();
+      const speed = now > lastProgressAt ? sector.length * 1000 / (now - lastProgressAt) : 0;
+      console.log(`OTA sector ${index + 1}/${totalSectors} uploaded (${written}/${total} bytes, ${formatKilobytesPerSecond(speed)}, ETA ${formatDuration((total - written) / speed)})`);
+      lastProgressAt = now;
+    }
+    phase = 'installation';
+    started = false;
+    await exchangeCommand(CMD_STOP);
+    await delay(500);
+    options.signal?.throwIfAborted();
+    if (signal.reason === abortError) throw abortError;
+    if (server.connected && !signal.aborted) server.disconnect();
+  } catch (error) {
+    if (phase === 'installation' && !(error instanceof OTARejection)) {
+      throw new OTAInterrupted(phase, options.signal?.reason ?? error, finalSectorAcknowledged);
+    }
+    if (options.signal?.aborted) throw options.signal.reason;
+    if (signal.reason === abortError) throw abortError;
+    if (!(error instanceof OTARejection) && writeSize > SMALL_WRITE_LIMIT) {
+      throw new OTAInterrupted(phase, error, finalSectorAcknowledged);
+    }
+    if (started && phase !== 'installation') await stopOnce().catch(() => {});
+    throw error;
+  } finally {
+    options.signal?.removeEventListener('abort', cancel);
+    device?.removeEventListener('gattserverdisconnected', disconnected);
+    for (const ch of [data, command]) {
+      if (server.connected && signal.reason !== linkError && ch) {
+        try { await waitForOTA(ch.stopNotifications(), new AbortController().signal, 1000, 'OTA cleanup'); }
+        catch { /* The link may be closing. */ }
+      }
+    }
+    cancelAttempt = undefined;
   }
 }
 
-function otaCommandNotificationHandler(event: Event): void {
-  const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
-  if (!value || value.byteLength < 20) return;
-
-  const receivedCrc = value.getUint16(18, true);
-  const crcInput = new Uint8Array(value.buffer, value.byteOffset, 18);
-  if (crc16_ccitt(crcInput) !== receivedCrc) return;
-
-  const command = value.getUint16(0, true);
-  if (command !== CMD_ACK) return;
-
-  const acknowledgedCommand = value.getUint16(2, true);
-  if (acknowledgedCommand !== expectedCommand) return;
-
-  const response = value.getUint16(4, true);
-
-  switch(response) {
-    case CMD_RESPONSE_OK:
-      commandStatus = 1;
-      commandErrorMessage = "";
-      break;
-    case CMD_RESPONSE_SIGNATURE_ERROR:
-      commandStatus = -2;
-      commandErrorMessage = "Firmware signature verification failed";
-      break;
-    case CMD_RESPONSE_NACK:
-      commandStatus = -1;
-      commandErrorMessage = "Command rejected";
-      break;
-    default:
-      commandStatus = -1;
-      commandErrorMessage = `Command rejected with response 0x${response.toString(16)}`;
-  }
+function commandAck(value: DataView, id: number): number | undefined {
+  if (value.byteLength < 20 || value.getUint16(0, true) !== CMD_ACK || value.getUint16(2, true) !== id) return;
+  const bytes = new Uint8Array(value.buffer, value.byteOffset, 18);
+  if (crc16_ccitt(bytes) === value.getUint16(18, true)) return value.getUint16(4, true);
 }
 
-function otaFirmwareNotificationHandler(event: Event): void {
-  const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
-  if (!value || value.byteLength < 4) return;
-
-  const sectorIndex = value.getUint16(0, true);
-  const response = value.getUint16(2, true);
-
-  if (sectorIndex !== expectedSector) return;
-
-  if (response === FW_RESPONSE_OK) {
-    firmwareStatus = 1;
-    return;
-  }
-
-  const desiredSector = value.byteLength >= 6 ? value.getUint16(4, true) : undefined;
-  if (response === FW_RESPONSE_INDEX_ERROR && desiredSector !== undefined && desiredSector > sectorIndex) {
-    console.warn(
-      `OTA firmware sector ${sectorIndex} already accepted; robot expects sector ${desiredSector}`
-    );
-    firmwareStatus = 1;
-    return;
-  }
-
-  firmwareStatus = -1;
-
-  const errorMessage = getFirmwareResponseError(response, desiredSector);
-  console.error(`OTA firmware NACK for sector ${sectorIndex}: ${errorMessage}`);
+function sectorAck(value: DataView, index: number): number | undefined {
+  if (value.byteLength < 4 || value.getUint16(0, true) !== index) return;
+  const status = value.getUint16(2, true);
+  if (status === FW_RESPONSE_INDEX_ERROR && value.byteLength >= 6 && value.getUint16(4, true) > index) return FW_RESPONSE_OK;
+  return status;
 }
 
-async function sendStartCommand(
-  otaCommandCharacteristic: BluetoothRemoteGATTCharacteristic,
-  firmwareLength: number
-): Promise<void> {
-  await bleWrite(otaCommandCharacteristic, buildCommand(CMD_FLASH, [
-    firmwareLength & 0xff,
-    (firmwareLength >> 8) & 0xff,
-    (firmwareLength >> 16) & 0xff,
-    (firmwareLength >> 24) & 0xff
-  ]));
+export function reportRetryProgress(bytes: number, complete = false): void {
+  const totalPackets = Math.ceil(bytes / FIRMWARE_SECTOR_SIZE);
+  dispatchProgress({ uploadedPackets: complete ? totalPackets : 0, totalPackets, percentage: complete ? 100 : 0 });
 }
 
-async function sendStopCommand(
-  otaCommandCharacteristic: BluetoothRemoteGATTCharacteristic
-): Promise<void> {
-  await bleWrite(otaCommandCharacteristic, buildCommand(CMD_STOP));
+function write(ch: BluetoothRemoteGATTCharacteristic, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+  return ch.properties?.writeWithoutResponse ? ch.writeValueWithoutResponse(bytes) : ch.writeValueWithResponse(bytes);
 }
 
 function buildCommand(
@@ -383,15 +297,18 @@ function buildCommand(
 function buildSectorPackets(
   sectorData: Uint8Array<ArrayBuffer>,
   sectorIndex: number,
-  mtuPayloadSize: number
+  writeSize: number
 ): Uint8Array<ArrayBuffer>[] {
   const packets: Uint8Array<ArrayBuffer>[] = [];
   let sectorSize = 0;
   let sequence = 0;
   let crc = 0;
 
+  const capacity = writeSize - 3;
   while (sectorSize < sectorData.length) {
-    const readLength = Math.min(mtuPayloadSize, sectorData.length - sectorSize);
+    const remaining = sectorData.length - sectorSize;
+    // Always leave room for both CRC bytes in the final packet.
+    const readLength = remaining <= capacity - 2 ? remaining : Math.min(capacity, remaining - 1);
     const chunk = sectorData.slice(sectorSize, sectorSize + readLength);
 
     sectorSize += readLength;
@@ -417,133 +334,6 @@ function buildSectorPackets(
   return packets;
 }
 
-/**
- * Finds the largest writeValueWithoutResponse payload that succeeds.
- * The OTA packet has a 3-byte header, so usable payload = probed_size - 3.
- * @returns The optimal MTU
- */
-async function probeMTUPayloadSize(
-  otaFirmwareCharacteristic: BluetoothRemoteGATTCharacteristic
-): Promise<number> {
-  if (!supportsWriteWithoutResponse(otaFirmwareCharacteristic)) {
-    // Compat mode: write-with-response payloads are fragmented/reassembled by
-    // the ATT layer (prepared writes), so the full packet size always fits.
-    console.warn("OTA compat mode: using write-with-response because write-without-response is not exposed");
-    return DEFAULT_MTU - 3;
-  }
-
-  const candidates = [510, 247, 185, 122, 23];
-  for (const size of candidates) {
-    try {
-      throwIfDisconnected();
-      await otaFirmwareCharacteristic.writeValueWithoutResponse(new Uint8Array(size));
-      return size - 3; // subtract 3-byte OTA header → usable payload
-    } catch {
-      throwIfDisconnected();
-      // BLE stack rejected this size — try smaller
-    }
-  }
-
-  return 20; // 23 - 3 header = 20 bytes absolute minimum
-}
-
-function resetCommandState(command?: number): void {
-  commandStatus = 0;
-  commandErrorMessage = "";
-  expectedCommand = command;
-}
-
-function waitForCommand(timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const settle = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      expectedCommand = undefined;
-      clearInterval(intervalId);
-      clearTimeout(timeoutId);
-      callback();
-    };
-
-    const checkStatus = () => {
-      if (!isOTAServerConnected()) {
-        settle(() => reject(new Error("Bluetooth GATT server disconnected during OTA upload")));
-      } else if (abortRequested) {
-        settle(() => reject(new Error("Firmware upload aborted")));
-      } else if (commandStatus === 1) {
-        settle(resolve);
-      } else if (commandStatus < 0) {
-        settle(() => reject(new Error(commandErrorMessage)));
-      }
-    };
-
-    const intervalId = setInterval(checkStatus, 50);
-    const timeoutId = setTimeout(() => {
-      if (commandStatus === 0) {
-        settle(() => reject(new Error("Command ACK timed out")));
-      }
-    }, timeoutMs);
-
-    checkStatus();
-  });
-}
-
-function waitForFirmware(timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const settle = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearInterval(intervalId);
-      clearTimeout(timeoutId);
-      callback();
-    };
-
-    const checkStatus = () => {
-      if (!isOTAServerConnected()) {
-        settle(() => reject(new Error("Bluetooth GATT server disconnected during OTA upload")));
-      } else if (abortRequested) {
-        settle(() => resolve(false));
-      } else if (firmwareStatus !== 0) {
-        settle(() => resolve(firmwareStatus === 1));
-      }
-    };
-
-    const intervalId = setInterval(checkStatus, 20);
-    const timeoutId = setTimeout(() => {
-      settle(() => resolve(false));
-    }, timeoutMs);
-
-    checkStatus();
-  });
-}
-
-async function bleWrite(
-  characteristic: BluetoothRemoteGATTCharacteristic,
-  data: Uint8Array<ArrayBuffer>
-): Promise<void> {
-  throwIfDisconnected();
-
-  if (supportsWriteWithoutResponse(characteristic)) {
-    await characteristic.writeValueWithoutResponse(data);
-  } else {
-    await characteristic.writeValueWithResponse(data);
-  }
-}
-
-/**
- * Old firmwares declare the OTA characteristics as plain "Write" without the
- * WriteWithoutResponse property. Permissive stacks (BlueZ / Android / Windows)
- * send Write-NR PDUs anyway, but CoreBluetooth (macOS / iPadOS) silently drops
- * them, so nothing ever reaches the device. When the property is missing we
- * fall back to write-with-response: slower, but works everywhere.
- */
-function supportsWriteWithoutResponse(characteristic: BluetoothRemoteGATTCharacteristic): boolean {
-  return Boolean(characteristic.properties?.writeWithoutResponse);
-}
-
 function dispatchProgress(
   progress: UploadProgress,
 ): void {
@@ -565,20 +355,6 @@ function getFirmwareResponseError(response: number, desiredSector?: number): str
       return "Cannot start OTA";
     default:
       return `0x${response.toString(16)}`;
-  }
-}
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isOTAServerConnected(): boolean {
-  return otaServer?.connected ?? false;
-}
-
-function throwIfDisconnected(): void {
-  if (!isOTAServerConnected()) {
-    throw new Error("Bluetooth GATT server disconnected during OTA upload");
   }
 }
 
