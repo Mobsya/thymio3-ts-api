@@ -18,6 +18,7 @@
     "test:coverage": "vitest run --coverage",
     "test:hardware": "THYMIO_HARDWARE=1 vitest run --config vitest.hardware.config.ts",
     "test:hardware:headless": "THYMIO_HARDWARE=1 THYMIO_HARDWARE_HEADLESS=1 vitest run --config vitest.hardware.config.ts",
+    "demo:test:browser": "node tests/demo-browser.mjs",
     "demo:install": "npm install --prefix demo",
     "demo:build": "tsc --noEmit && tsdown && npm run build --prefix demo",
     "demo:run": "tsc --noEmit && tsdown && npm run dev --prefix demo"
@@ -29,7 +30,7 @@
     "@vitest/browser-playwright": "^5.0.0",
     "@vitest/coverage-v8": "^5.0.0",
     "jsdom": "^30.1.3",
-    "playwright": "^1.65.0",
+    "playwright": "^1.65.1",
     "tsdown": "^0.23.7",
     "typescript": "^7.0.2",
     "vitest": "^5.0.0"
