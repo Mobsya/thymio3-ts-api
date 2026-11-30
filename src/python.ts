@@ -13,7 +13,8 @@ type PythonLoadResult = {
 
 export async function sendPythonScript(
   pythonCharacteristic: BluetoothRemoteGATTCharacteristic,
-  script: string
+  script: string,
+  otaRecoverySignal?: AbortSignal, // OTA_LEGACY_1_10_4
 ): Promise<void> {
   const encoder = new TextEncoder();
   const scriptDataArray = encoder.encode(script);
@@ -25,6 +26,7 @@ export async function sendPythonScript(
 
     const cleanup = () => {
       pythonCharacteristic.removeEventListener("characteristicvaluechanged", onResponse);
+      otaRecoverySignal?.removeEventListener("abort", onAbort); // OTA_LEGACY_1_10_4
       if (timeoutId !== undefined) {
         clearTimeout(timeoutId);
       }
@@ -46,21 +48,29 @@ export async function sendPythonScript(
       if (id !== PYTHON_LOAD_SUCCESS_RESPONSE_ID) return;
 
       const loadResult = getPythonLoadResult(value.getUint8(1));
-      dispatchPythonLoadResultEvent(loadResult);
+      if (!otaRecoverySignal) { // OTA_LEGACY_1_10_4: keep internal scripts out of public events.
+        dispatchPythonLoadResultEvent(loadResult);
+        if (loadResult.success) dispatchExecutionStatusEvent(true);
+      } // OTA_LEGACY_1_10_4
 
       if (loadResult.success) {
-        dispatchExecutionStatusEvent(true);
         settle(resolve);
       } else {
         settle(() => reject(new Error(`[Python upload]: ${loadResult.message}`)));
       }
     };
 
+    const onAbort = () => settle(() => reject(otaRecoverySignal?.reason)); // OTA_LEGACY_1_10_4
+    if (otaRecoverySignal?.aborted) { onAbort(); return; } // OTA_LEGACY_1_10_4
+    otaRecoverySignal?.addEventListener("abort", onAbort); // OTA_LEGACY_1_10_4
     pythonCharacteristic.addEventListener("characteristicvaluechanged", onResponse);
 
     try {
       for (const packet of packets) {
-        await queueBluetoothCall(() => pythonCharacteristic.writeValueWithResponse(packet));
+        await queueBluetoothCall(() => {
+          otaRecoverySignal?.throwIfAborted(); // OTA_LEGACY_1_10_4
+          return pythonCharacteristic.writeValueWithResponse(packet);
+        });
         if (settled) return;
       }
 
@@ -75,10 +85,14 @@ export async function sendPythonScript(
 
 export async function executeLoadedScript(
   pythonCharacteristic: BluetoothRemoteGATTCharacteristic,
+  otaRecoverySignal?: AbortSignal, // OTA_LEGACY_1_10_4
 ): Promise<void> {
   const packet = new Uint8Array([0x02]);
 
-  await queueBluetoothCall(() => pythonCharacteristic.writeValueWithResponse(packet));
+  await queueBluetoothCall(() => {
+    otaRecoverySignal?.throwIfAborted(); // OTA_LEGACY_1_10_4
+    return pythonCharacteristic.writeValueWithResponse(packet);
+  });
 }
 
 export async function stopScriptExecution(

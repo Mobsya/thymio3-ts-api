@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160">
+  <style>
+    .lid { fill: #fffdf3; }
+    .casing { fill: #e0e4df; }
+    .side { fill: #b8c0b9; }
+    .outline { stroke: #485357; }
+    .controls { fill: #485357; }
+    .detail { color: #687575; }
+    .hardware { fill: #283337; }
+    .stripe { stroke: #efac22; }
+    @media (prefers-color-scheme: dark) {
+      .lid { fill: #f0e9ff; }
+      .casing { fill: #c2b4d6; }
+      .side { fill: #9685ad; }
+      .outline { stroke: #665277; }
+      .controls { fill: #665277; }
+      .detail { color: #a185bf; }
+      .hardware { fill: #2a2235; }
+      .stripe { stroke: #c6ff47; }
+    }
+  </style>
+
+  <path d="M12 43V13h32m152 0h32v30M12 117v30h32m152 0h32v-30"
+        class="detail" fill="none" stroke="currentColor" stroke-width="2" opacity=".65"/>
+
+  <!-- The near wheel sits behind the open arch in the left side panel. -->
+  <g class="outline" stroke-width="2" stroke-linejoin="round">
+    <path class="hardware" d="M31 46 74 88v49l-11-9-6-5-18-17-8-8Z"/>
+    <g class="detail" transform="rotate(-13 47 100)">
+      <ellipse class="hardware" cx="47" cy="100" rx="11.5" ry="26"/>
+      <ellipse class="casing" cx="46" cy="100" rx="8" ry="21" stroke="currentColor"/>
+      <ellipse cx="46" cy="100" rx="3" ry="8" fill="currentColor" stroke="none"/>
+    </g>
+    <path class="side" d="m31 46 44 42v50l-7-5v-7l-6-6-1 5-3-1c0-19-8-49-18-51-7-2-9 9-6 26l-3-2Z"/>
+    <path class="casing" d="M72 87c54 12 122-8 135-31v44c-1 18-42 36-85 41-18 2-37 1-50-2Z"/>
+    <path class="lid" d="m35 42 118-26q4-1 8 2l43 33q5 4 2 9c-17 23-78 40-131 30q-3 0-5-3L33 49q-4-5 2-7Z"/>
+  </g>
+
+  <!-- Controls and fasteners share the perspective of the lid. -->
+  <g transform="matrix(.90 -.21 .55 .49 119 50)">
+    <circle class="detail" r="12" fill="none" stroke="currentColor" stroke-width="4"/>
+    <g class="controls">
+      <path d="m0-26 6 8H-6Zm26 26-8 6V-6ZM0 26l-6-8H6ZM-26 0l8-6V6Z"/>
+      <circle cx="-59" cy="-27" r="3"/><circle cx="53" cy="-27" r="3"/>
+      <circle cx="-59" cy="32" r="3"/><circle cx="53" cy="32" r="3"/>
+    </g>
+  </g>
+
+  <path class="stripe" d="M76 94c51 8 106-7 127-28" fill="none" stroke-width="3"/>
+  <g class="hardware">
+    <rect x="81" y="111" width="11" height="8" rx="1.6" transform="rotate(7 86 115)"/>
+    <rect x="114" y="113" width="11" height="8" rx="1.6"/>
+    <rect width="11" height="8" rx="1.6" transform="translate(148 108) skewY(-14)"/>
+    <rect width="9" height="8" rx="1.6" transform="translate(177 97) skewY(-28)"/>
+    <rect width="6" height="8" rx="1.6" transform="translate(198 84) skewY(-43)"/>
+  </g>
+</svg>

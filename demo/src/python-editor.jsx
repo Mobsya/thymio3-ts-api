@@ -1,7 +1,51 @@
 import { useEffect, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
+import Editor, { loader } from "@monaco-editor/react";
 import { registerThymioPythonLanguage } from "./thymio-python-intellisense";
 import "./python-editor.css";
+
+loader.config({ paths: { vs: new URL('./assets/monaco/vs', window.location.href).href } });
+
+function defineCockpitTheme(monaco) {
+  const styles = getComputedStyle(document.documentElement);
+  const color = name => styles.getPropertyValue(`--${name}`).trim();
+  monaco.editor.defineTheme('thymio-cockpit', {
+    base: document.documentElement.dataset.theme === 'dark' ? 'vs-dark' : 'vs',
+    inherit: true,
+    rules: [
+      { token: 'comment', foreground: color('muted').slice(1) },
+      { token: 'keyword', foreground: color('primary').slice(1) },
+      { token: 'string', foreground: color('success').slice(1) },
+      { token: 'number', foreground: color('warning').slice(1) },
+    ],
+    colors: {
+      'editor.background': color('panel-inset'),
+      'editor.foreground': color('text'),
+      'editor.lineHighlightBackground': color('panel-soft'),
+      'editor.selectionBackground': color('editor-selection'),
+      'editor.inactiveSelectionBackground': color('editor-inactive-selection'),
+      'editorCursor.foreground': color('success'),
+      'editorLineNumber.foreground': color('muted'),
+      'editorLineNumber.activeForeground': color('success'),
+      'editorIndentGuide.background1': color('border'),
+      'editorIndentGuide.activeBackground1': color('border-strong'),
+      'editorWidget.background': color('panel'),
+      'editorWidget.foreground': color('text'),
+      'editorWidget.border': color('border-strong'),
+      'editorSuggestWidget.background': color('panel'),
+      'editorSuggestWidget.foreground': color('text'),
+      'editorSuggestWidget.border': color('border-strong'),
+      'editorSuggestWidget.selectedBackground': color('primary-soft'),
+      'editorSuggestWidget.highlightForeground': color('success'),
+      'editorSuggestWidget.selectedHighlightForeground': color('success'),
+      'editorHoverWidget.background': color('panel'),
+      'editorHoverWidget.foreground': color('text'),
+      'editorHoverWidget.border': color('border-strong'),
+      'editorError.foreground': color('danger-text'),
+      'editorWarning.foreground': color('warning'),
+      'focusBorder': color('focus'),
+    },
+  });
+}
 
 let pyodidePromise = null;
 
@@ -24,52 +68,36 @@ async function loadPyodideOnce() {
   return pyodidePromise;
 }
 
-function debounce(fn, ms) {
-  let t;
-  return (...args) => {
-    clearTimeout(t);
-    t = setTimeout(() => fn(...args), ms);
-  };
-}
-
-export default function PythonEditor({ value, onChange, height }) {
-  const monacoRef = useRef(null);
+export default function PythonEditor({ theme, value, onChange, onReady, saveFailed, footerTools }) {
   const editorRef = useRef(null);
-  const validateRef = useRef(() => {});
-
   const [pyodide, setPyodide] = useState(null);
-  const [pyodideReady, setPyodideReady] = useState(false);
+  const [checkerFailed, setCheckerFailed] = useState(false);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    if (mounted) {
+      const { monaco } = editorRef.current;
+      defineCockpitTheme(monaco);
+      monaco.editor.setTheme('thymio-cockpit');
+    }
+  }, [mounted, theme]);
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      try {
-        const p = await loadPyodideOnce();
-        if (!cancelled) {
-          setPyodide(p);
-          setPyodideReady(true);
-        }
-      } catch {
-        if (!cancelled) setPyodideReady(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    loadPyodideOnce().then(runtime => {
+      if (!cancelled) setPyodide(runtime);
+    }).catch(() => {
+      if (!cancelled) setCheckerFailed(true);
+    });
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
-    validateRef.current = debounce(async (code) => {
-        const monaco = monacoRef.current;
-        const editor = editorRef.current;
-        const model = editor?.getModel?.();
-        if (!monaco || !model) return;
-
-        if (!pyodide) {
-          monaco.editor.setModelMarkers(model, "python-syntax", []);
-          return;
-        }
-
+    if (!mounted || !pyodide) return;
+    const { editor, monaco } = editorRef.current;
+    const model = editor.getModel();
+    const timer = setTimeout(() => {
+        const code = model.getValue();
         try {
           pyodide.globals.set("___code___", code);
 
@@ -137,31 +165,25 @@ _syntax_check(___code___)
             // Pyodide globals cleanup is best-effort.
           }
         }
-      }, 250);
-  }, [pyodide]);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [pyodide, mounted, value]);
 
   return (
     <div className="python-editor">
-      <div className="python-editor-status">
-        Python syntax check: {pyodideReady ? "ready" : "loading…"}
-      </div>
-
-      <Editor
-        height={height ?? "100%"}
+      <div className="python-editor-region"><Editor
+        height="100%"
+        theme="thymio-cockpit"
+        beforeMount={defineCockpitTheme}
         defaultLanguage="python"
         value={value}
-        onChange={(v) => {
-          const next = v ?? "";
-          onChange(next);
-          validateRef.current(next);
-        }}
+        onChange={onChange}
         onMount={(editor, monaco) => {
-          editorRef.current = editor;
-          monacoRef.current = monaco;
-
+          editorRef.current = { editor, monaco };
           registerThymioPythonLanguage(monaco);
+          onReady(editor);
+          setMounted(true);
 
-          // editor polish
           editor.updateOptions({
             minimap: { enabled: false },
             fontSize: 14,
@@ -175,15 +197,17 @@ _syntax_check(___code___)
             suggestOnTriggerCharacters: true,
             snippetSuggestions: "top",
           });
-
-          // run initial validation
-          validateRef.current(value ?? "");
         }}
         options={{
           scrollBeyondLastLine: false,
           renderLineHighlight: "all",
         }}
-      />
+      /></div>
+      <footer className="python-editor-status">
+        {footerTools}
+        {saveFailed && <span role="status">Browser save unavailable</span>}
+        <span>Syntax check {checkerFailed ? 'unavailable' : pyodide ? 'ready' : 'loading…'}</span>
+      </footer>
     </div>
   );
 }
